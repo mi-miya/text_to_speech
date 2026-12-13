@@ -61,7 +61,7 @@ Windows のナレーター用自然音声 v1.0.5(インストール済み)は復
 
 - モデル置き場: `tools\NarratorVoices\Nanami_1.0.4\`(アダプタ公式 Wiki 記載のリンクから取得)
 - レジストリ: `HKCU\Software\NaturalVoiceSAPIAdapter\Enumerator` の
-  `NarratorVoicePath` = `C:\Users\trbnp\text_to_speech\tools\NarratorVoices`
+  `NarratorVoicePath` = `C:\Users\trbnp\voice_tools\text_to_speech\tools\NarratorVoices`
 - このフォルダに `Tokens.xml` を含む音声フォルダを追加すると他の声も増やせる
   (男性声 Keita v1.0.4 も同じ Wiki ページから入手可能)
 
@@ -72,8 +72,8 @@ PowerShell で一度実行すると、スタートアップに `launch.vbs` の�
 ```powershell
 $ws = New-Object -ComObject WScript.Shell
 $s = $ws.CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\読み上げツール.lnk")
-$s.TargetPath = "C:\Users\trbnp\text_to_speech\launch.vbs"
-$s.WorkingDirectory = "C:\Users\trbnp\text_to_speech"
+$s.TargetPath = "C:\Users\trbnp\voice_tools\text_to_speech\launch.vbs"
+$s.WorkingDirectory = "C:\Users\trbnp\voice_tools\text_to_speech"
 $s.Save()
 ```
 
