@@ -136,6 +136,8 @@ COVER_IMAGE_MIN = 300
 # 押した要素の先頭の行が、スクロールで欄の上へ隠れていて矩形が取れないとき、
 # 押した位置の行を探して先へ進む行数の上限(要素の中だけを進む)。
 CLIPPED_WALK_MAX = 64
+# 「行」の矩形がこの高さ以上で、中身が ￼ だけなら、行ではなく入れ物とみなす。
+EMBED_BLOCK_MIN = 200
 
 TREE_SCOPE_DESCENDANTS = 4 # UIA の TreeScope_Descendants (uiautomation は定数を公開していない)
 
@@ -373,7 +375,6 @@ class TextCapturer(threading.Thread):
         except Exception:
             return None
         node = control
-        below = None   # node の子のうち、クリック対象へ続く側の RuntimeId
         for _ in range(TILE_WALK_UP):
             if node is None or _is_document(node):
                 return None
@@ -381,20 +382,29 @@ class TextCapturer(threading.Thread):
                 children = node.GetChildren()
             except Exception:
                 return None
-            fixed = self._retarget_in_list(children, below, x, y, log)
+            fixed = self._retarget_in_list(children, x, y, log)
             if fixed is not None:
                 return fixed
             # この段は並びどおり(またはリストではない)。項目ごと古い位置に
             # ある場合、項目の内側はつじつまが合って見えるので、外側も調べる。
             try:
-                below = node.GetRuntimeId()
                 node = node.GetParentControl()
             except Exception:
                 return None
         return None
 
-    def _retarget_in_list(self, children, below, x, y, log=None):
-        """children が縦のリストで、クリックを受けるべき項目の矩形が古ければ選び直す。"""
+    def _retarget_in_list(self, children, x, y, log=None):
+        """children が縦のリストで、クリックを受けるべき項目の矩形が古ければ選び直す。
+
+        補正するのは、クリックを受けるべき項目の矩形がクリック位置から外れている
+        ときだけ。_tiling_slots は多数派の並びを正しいとみなすが、上の投稿が後から
+        伸びた直後(X が翻訳を差し込んだ、返信が読み込まれた等)は、押し下げられた
+        下の投稿すべてが古い位置のままで多数派になり、正しく報告している少数の
+        投稿のほうが「ずれている」と出る。そこで補正すると、押した行の数行〜十数行
+        先から読み上げてしまう(実測: 1 行目を押して +60px / +211px 補正され、
+        3 行目 / 11 行目から読んだ)。項目の矩形がクリック位置を含んでいるなら、
+        クリックはすでにその項目に当たっているので、報告された位置を信用する。
+        """
         if len(children) < TILE_MIN_ITEMS:
             return None
         rects = []
@@ -414,17 +424,11 @@ class TextCapturer(threading.Thread):
         shift = slots[target][2]
         if abs(shift) < TILE_STALE_MIN:
             return None   # 余白による小さな食い違い。矩形は信用できる
-        on_path = None
-        if below is not None:
-            for i, child in enumerate(children):
-                try:
-                    if child.GetRuntimeId() == below:
-                        on_path = i
-                        break
-                except Exception:
-                    pass
-        if abs(shift) <= TILE_TOLERANCE and (below is None or on_path == target):
-            return None   # 並びどおり。矩形は信用できる
+        if rects[target][1] <= y < rects[target][3]:
+            if log is not None:
+                log.append(f"=> 古い矩形の補正を見送り: 項目[{target}] は {shift:+d}px "
+                           f"ずれて見えるが、矩形がクリック位置を含む")
+            return None
         shifted_y = y + shift
         found, depth, leaf = self._resolve_click_target(children[target], x, shifted_y)
         if not leaf and not depth:
@@ -636,7 +640,8 @@ class TextCapturer(threading.Thread):
         if big_pat is not None and not use_aggregate:
             tail = self._read_to_boundary(
                 big_pat, control, boundary_range, x, y,
-                coarse=coarse, expected_anchor=control_anchor, log=log)
+                coarse=coarse, expected_anchor=control_anchor, log=log,
+                find_item=item is None)
             if tail and tail.strip():
                 log.append(f"=> クリック位置→境界末尾 成功 長={len(tail)}")
                 return tail
@@ -776,6 +781,28 @@ class TextCapturer(threading.Thread):
         except Exception:
             pass
 
+        if pattern is not None and _is_embedded_block(seed, y):
+            # 種の「行」が、入れ物を表す 1 文字(￼)だけで、矩形が入れ物全体を覆って
+            # いる。Chromium がツリーを作りかけのとき、押した位置にメッセージではなく
+            # 会話全体の入れ物が返るとこうなる(Claude デスクトップの実測: 矩形が
+            # y=294..1361)。矩形はクリック位置を含むので「一致」に見えるが、行は
+            # 特定できていない。そのまま読むと会話の先頭から読み上げてしまうので、
+            # 座標から行を取り直す。
+            pointed = None
+            try:
+                pointed = pattern.RangeFromPoint(x, y)
+                if pointed is not None:
+                    pointed.ExpandToEnclosingUnit(auto.TextUnit.Line, waitTime=0)
+            except Exception:
+                pointed = None
+            if pointed is not None and not _is_embedded_block(pointed, y):
+                if log is not None:
+                    log.append(f"  行候補: 入れ物を表す 1 文字だった(高さ "
+                               f"{_rects_height(_rects(seed))}px)→ 座標から行を取り直す")
+                seed, element = pointed, None
+            elif log is not None:
+                log.append("  行候補: 入れ物を表す 1 文字(座標から取り直しても同じ)")
+
         probes = [0]
 
         def line_at(offset):
@@ -893,6 +920,31 @@ class TextCapturer(threading.Thread):
                     near = mid
                 else:
                     far, far_measured = mid, True
+
+        # 挟み込んだ 2 行のうち、矩形がクリック位置のすぐ近く(PAD_NEAR 以内)に
+        # ある行は、位置を矩形で確かめられたものとして扱う。行間や段落の上下の
+        # 余白は数 px〜十数 px しかなく、そこを押しただけで「位置を特定できず」
+        # として取得失敗にしていた(Claude デスクトップの実測: 行の 4px 上、
+        # 12px 下を押して失敗)。上の行を優先し、無ければ下の行から読む。
+        best = None   # (優先順, 距離, 範囲, 上下)
+        for offset in [near] + ([far] if bracketed and far_measured else []):
+            cand, s, _ = line_at(offset)
+            if cand is None or s is None:
+                continue
+            gap = _rects_gap(_rects(cand), y)
+            if gap > PAD_NEAR:
+                continue
+            # 同じくらいの近さなら上の行(押した箇所を読み飛ばさない)。下の行が
+            # 倍以上近いときだけ下を採る(段落の上の余白を押した場合)。
+            key = (gap if s == 1 else gap * 2 + 1, gap, s)
+            if best is None or key < best[0]:
+                best = (key, gap, cand, s)
+        if best is not None:
+            if log is not None:
+                log.append(f"=> 行特定: 行間・余白を押した → {best[1]}px 離れた"
+                           f"{'上' if best[3] == 1 else '下'}の行を採用 "
+                           f"(探索{probes[0]}回)")
+            return start_at(best[2]), True
 
         if not bracketed and near == 0:
             # 一度も矩形で検証できていない。移動先の行には何の根拠も無いので、
@@ -1297,8 +1349,26 @@ class TextCapturer(threading.Thread):
                 return None
         return None
 
+    def _item_range_around(self, pattern, text_range):
+        """text_range を包む項目 (role=article 等) の範囲。見つからなければ None。"""
+        try:
+            node = text_range.GetEnclosingControl()
+        except Exception:
+            return None
+        for _ in range(MAX_WALK_UP):
+            if node is None or _is_document(node):
+                return None
+            try:
+                if (node.AriaRole or "") in ITEM_ROLES:
+                    return self._range_from_child(pattern, node)
+                node = node.GetParentControl()
+            except Exception:
+                return None
+        return None
+
     def _read_to_boundary(self, pattern, control, boundary_range, x, y,
-                          coarse=False, expected_anchor="", log=None):
+                          coarse=False, expected_anchor="", log=None,
+                          find_item=False):
         """クリック位置(行頭にそろえる)から、クリックした項目の末尾までを返す。
 
         開始位置: RangeFromPoint(座標→文字位置)は、X のタイムラインのように
@@ -1363,6 +1433,16 @@ class TextCapturer(threading.Thread):
             if log is not None:
                 log.append("=> クリック位置を特定できず(粗いノード+矩形不一致)→ 取得失敗")
             return ""
+        if find_item and matched:
+            # 押した要素から親を辿っても項目 (article 等) に出会えなかった(押した
+            # 位置に会話全体の入れ物が返った等)。読み始めの行は分かったので、その行を
+            # 包む項目を探し、そこで読み終える。探さないと、押したメッセージより後の
+            # メッセージまで読み続けてしまう。
+            item_range = self._item_range_around(pattern, r)
+            if item_range is not None:
+                boundary_range = item_range
+                if log is not None:
+                    log.append("  終端: 読み始めの行を包む項目を境界にする")
 
         def accept(text):
             """採用する本文を返す(破棄するなら None)。
@@ -1701,6 +1781,22 @@ def _rects_side(rects, y):
     if y >= bottom:
         return 1
     return 0
+
+
+def _is_embedded_block(text_range, y):
+    """範囲が、クリック位置を覆う大きな入れ物を表す 1 文字(￼)だけか。
+
+    TextPattern は子要素を ￼ (U+FFFC) 1 文字で表し、その矩形は子要素全体になる。
+    本文の 1 行やアイコン・顔写真(数十 px)は当てはまらない。
+    """
+    rects = _rects(text_range)
+    if _rects_side(rects, y) != 0 or _rects_height(rects) < EMBED_BLOCK_MIN:
+        return False
+    try:
+        text = text_range.GetText(16) or ""
+    except Exception:
+        return False
+    return bool(text) and not text.replace("￼", "").strip()
 
 
 def _rects_gap(rects, y):

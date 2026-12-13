@@ -361,6 +361,69 @@ class LineSeekIntoUnmeasurableRegionTests(unittest.TestCase):
         self.assertEqual(self.TEXT[32:40], rng.GetText())
 
 
+class _SpacedLineRange(_LineRange):
+    """行と行のあいだに余白がある TextRange。行 n は y = n*PITCH .. n*PITCH+H。"""
+
+    PITCH = 40
+    MEASURED_LINES = 99
+
+    def Clone(self):
+        return type(self)(self.text, self.start, self.end)
+
+    def GetBoundingRectangles(self):
+        rects = []
+        for i in range(self.start, self.end):
+            line, col = divmod(i, self.LINE_LEN)
+            rects.append(_FakeRect(col * self.W, line * self.PITCH,
+                                   (col + 1) * self.W, line * self.PITCH + self.H))
+        return rects
+
+
+class _FarSpacedLineRange(_SpacedLineRange):
+    PITCH = 120
+
+
+class GapClickTests(unittest.TestCase):
+    """行間や段落の余白を押したとき(Claude デスクトップの実測: 以前は取得失敗)。"""
+
+    TEXT = "".join(c * 10 for c in "abcdef")   # 1 行に 1 種類の文字
+
+    def setUp(self):
+        self.capturer = TextCapturer(lambda t: None, lambda: None, debug=False)
+
+    def _start(self, cls, start_line, y):
+        seed = cls(self.TEXT, start_line * 10, start_line * 10 + 10)
+        return self.capturer._start_range_at_point(None, 20, y, seed=seed)
+
+    def test_a_click_just_below_a_line_reads_from_that_line(self):
+        # 2 行目は y=40..60、3 行目は y=80..100。y=65 は 2 行目の 5px 下
+        rng, verified = self._start(_SpacedLineRange, 0, 65)
+        self.assertTrue(verified)
+        self.assertEqual({"b"}, set(rng.GetText()))
+
+    def test_a_click_just_above_the_first_line_reads_from_it(self):
+        # 上に行が無い(段落の上の余白)。すぐ下の行から読む
+        class Shifted(_SpacedLineRange):
+            def GetBoundingRectangles(self):
+                rects = super().GetBoundingRectangles()
+                return [_FakeRect(r.left, r.top + 100, r.right, r.bottom + 100)
+                        for r in rects]
+        rng, verified = self._start(Shifted, 0, 96)
+        self.assertTrue(verified)
+        self.assertEqual({"a"}, set(rng.GetText()))
+
+    def test_the_line_found_by_seeking_back_is_used_too(self):
+        # 種が押した位置より下の行(5 行目)。戻って 2 行目の下の余白を見つける
+        rng, verified = self._start(_SpacedLineRange, 4, 65)
+        self.assertTrue(verified)
+        self.assertEqual({"b"}, set(rng.GetText()))
+
+    def test_a_click_far_from_every_line_is_still_unverified(self):
+        # 行は y=0..20 と y=120..140。y=70 はどちらからも 32px より遠い
+        _, verified = self._start(_FarSpacedLineRange, 0, 70)
+        self.assertFalse(verified)
+
+
 class _HiddenHeadRange(_LineRange):
     """先頭の HIDDEN_LINES 行がスクロールで欄の上へ隠れ、矩形が取れない TextRange。"""
 
@@ -652,14 +715,78 @@ class RetargetThresholdTests(unittest.TestCase):
         rects = [(0, i * 100, 600, i * 100 + 100) for i in range(12)]
         rects.append((0, 1207, 600, 1400))
         children = [_FakeItem(r) for r in rects]
-        self.assertIsNone(self.capturer._retarget_in_list(children, None, 300, 1300))
+        self.assertIsNone(self.capturer._retarget_in_list(children, 300, 1300))
 
     def test_a_large_shift_is_still_corrected(self):
         children = [_FakeItem(r) for r in TilingSlotsTests.RECTS]
-        fixed = self.capturer._retarget_in_list(children, None, 300, -100)
+        fixed = self.capturer._retarget_in_list(children, 300, -100)
         self.assertIsNotNone(fixed)
         self.assertIs(children[4], fixed[0])
         self.assertEqual(-100 - 463, fixed[2])
+
+    def test_an_item_whose_rect_holds_the_click_is_not_moved(self):
+        # X の実測: 先頭の投稿が後から 60px 伸び、下の投稿すべてが古い位置のまま
+        # 多数派になった。正しく報告している先頭の投稿が「+60px ずれ」と出るが、
+        # 押した位置はその投稿の矩形の中にある。補正すると数行先から読んでいた
+        rects = [(0, 60, 600, 460)]
+        rects += [(0, 400 + i * 100, 600, 500 + i * 100) for i in range(8)]
+        children = [_FakeItem(r) for r in rects]
+        log = []
+        self.assertIsNone(self.capturer._retarget_in_list(children, 300, 100, log))
+        self.assertIn("見送り", log[0])
+
+
+class _BlockRange(_LineRange):
+    """入れ物を表す 1 文字(￼)だけの範囲。矩形は入れ物全体 (y=0..1000)。"""
+
+    def __init__(self):
+        super().__init__("￼")
+
+    def Clone(self):
+        return _BlockRange()
+
+    def ExpandToEnclosingUnit(self, unit, waitTime=0):
+        pass
+
+    def GetBoundingRectangles(self):
+        return [_FakeRect(0, 0, 600, 1000)]
+
+
+class _PointPattern:
+    def __init__(self, found):
+        self.found = found
+
+    def RangeFromPoint(self, x, y):
+        return self.found.Clone()
+
+
+class EmbeddedBlockSeedTests(unittest.TestCase):
+    """押した位置に会話全体の入れ物が返ったとき(Claude デスクトップの実測)。"""
+
+    TEXT = "0123456789" * 6
+
+    def setUp(self):
+        self.capturer = TextCapturer(lambda t: None, lambda: None, debug=False)
+
+    def test_a_block_placeholder_is_recognised(self):
+        self.assertTrue(capture._is_embedded_block(_BlockRange(), 500))
+        # 本文の 1 行や、クリック位置を含まない入れ物は当てはまらない
+        self.assertFalse(capture._is_embedded_block(_LineRange(self.TEXT, 0, 10), 10))
+        self.assertFalse(capture._is_embedded_block(_BlockRange(), 1500))
+
+    def test_the_line_is_taken_from_the_point_instead_of_the_block(self):
+        # 以前は入れ物の矩形がクリック位置を含むので「一致」とし、先頭から読んでいた
+        pattern = _PointPattern(_LineRange(self.TEXT, 30, 40))
+        rng, verified = self.capturer._start_range_at_point(
+            pattern, 20, 70, seed=_BlockRange())
+        self.assertTrue(verified)
+        self.assertEqual(self.TEXT[32:40], rng.GetText())
+
+    def test_the_block_is_kept_when_the_point_gives_nothing_better(self):
+        rng, verified = self.capturer._start_range_at_point(
+            _PointPattern(_BlockRange()), 20, 70, seed=_BlockRange())
+        self.assertTrue(verified)
+        self.assertEqual("￼", rng.GetText())
 
 
 class _Element:
