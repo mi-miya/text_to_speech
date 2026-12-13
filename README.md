@@ -45,6 +45,16 @@ pip install -r requirements.txt
 
 その後 `launch.vbs` をダブルクリック。
 
+自然音声 (Nanami / Keita) も使うなら、続けて次を一度実行する
+(アダプタと音声モデルの取得・展開・登録をまとめて行う。COM 登録で昇格を求められる):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup_natural_voice.ps1
+```
+
+`tools\` は容量が大きく git 管理外のため、クローン直後は入っていない。
+実行しなくても Windows 標準の Haruka で動く。
+
 ## 自然な音声について (導入済み)
 
 [NaturalVoiceSAPIAdapter](https://github.com/gexgd0419/NaturalVoiceSAPIAdapter) v0.2.9
@@ -61,21 +71,29 @@ Windows のナレーター用自然音声 v1.0.5(インストール済み)は復
 
 - モデル置き場: `tools\NarratorVoices\Nanami_1.0.4\`(アダプタ公式 Wiki 記載のリンクから取得)
 - レジストリ: `HKCU\Software\NaturalVoiceSAPIAdapter\Enumerator` の
-  `NarratorVoicePath` = `C:\Users\trbnp\voice_tools\text_to_speech\tools\NarratorVoices`
+  `NarratorVoicePath` = このリポジトリの `tools\NarratorVoices` の絶対パス
+  (パスに非 ASCII 文字が含まれると音声の読み込みに失敗する)
 - このフォルダに `Tokens.xml` を含む音声フォルダを追加すると他の声も増やせる
   (男性声 Keita v1.0.4 も同じ Wiki ページから入手可能)
 
 ## Windows 起動時に自動起動する
 
-PowerShell で一度実行すると、スタートアップに `launch.vbs` のショートカットが作られます:
+このフォルダで PowerShell を開いて一度実行すると、スタートアップにショートカットが
+作られます:
 
 ```powershell
+$dir = (Get-Location).Path
 $ws = New-Object -ComObject WScript.Shell
 $s = $ws.CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\読み上げツール.lnk")
-$s.TargetPath = "C:\Users\trbnp\voice_tools\text_to_speech\launch.vbs"
-$s.WorkingDirectory = "C:\Users\trbnp\voice_tools\text_to_speech"
+$s.TargetPath = "$env:SystemRoot\System32\wscript.exe"
+$s.Arguments = "`"$dir\launch.vbs`""
+$s.WorkingDirectory = $dir
 $s.Save()
 ```
+
+リンク先を `launch.vbs` ではなく `wscript.exe` にしているのは、`.lnk` のリンク先が
+実行ファイルでないとタスクバーにピン留めできないためです。デスクトップに置く
+ショートカットも同じ形にしておくと、そのままピン留めできます。
 
 ## 制限事項
 
