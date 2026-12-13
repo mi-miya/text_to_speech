@@ -617,6 +617,78 @@ class StaleTabPageTests(unittest.TestCase):
             _FakeNode("TextControl", "メモ帳"), 500, 500, []))
 
 
+class EmptyHostBesidePageTests(unittest.TestCase):
+    """Chrome が同じ枠の下に、空の入れ物と中身のあるページの入れ物を並べる場合。"""
+
+    HOST = ("PaneControl", "Chrome Legacy Window", "Chrome_RenderWidgetHostHWND")
+
+    def setUp(self):
+        rect = (0, 100, 1000, 1000)
+        self.window = _FakeNode("WindowControl", "ポスト / X - Google Chrome",
+                                rect=(0, 0, 1000, 1000))
+        self.empty = _FakeNode(*self.HOST, rect=rect)
+        self.doc = _TextDoc("投稿の本文")
+        self.text = _FakeNode("TextControl", "投稿の本文", rect=(100, 400, 900, 600),
+                              parent=self.doc)
+        self.doc._children = [self.text]
+        self.host = _link(_FakeNode(*self.HOST, rect=rect), self.doc)
+        self.frame = _link(_FakeNode("PaneControl", rect=rect), self.empty, self.host)
+        _link(self.window, self.frame)
+        self.capturer = TextCapturer(lambda t: None, lambda: None, debug=False)
+
+    def test_descending_prefers_the_host_that_has_a_page(self):
+        node, depth, leaf = self.capturer._resolve_click_target(self.frame, 500, 500)
+        self.assertIs(self.text, node)
+        self.assertTrue(leaf)
+
+    def test_an_empty_host_is_still_returned_when_it_is_the_only_one(self):
+        self.frame._children = [self.empty]
+        node, depth, _ = self.capturer._resolve_click_target(self.frame, 500, 500)
+        self.assertIs(self.empty, node)
+        self.assertEqual(1, depth)
+
+    def test_the_page_beside_an_empty_host_is_searched(self):
+        self.capturer._search_by_rect = lambda root, x, y, log=None: (
+            self.text if root is self.doc else None)
+        self.assertIs(self.text,
+                      self.capturer._page_beside_empty(self.empty, 500, 500, []))
+
+    def test_it_gives_up_when_no_other_host_has_a_page(self):
+        self.frame._children = [self.empty]
+        self.assertIsNone(self.capturer._page_beside_empty(self.empty, 500, 500, []))
+
+    def test_a_leftover_host_directly_under_the_window_is_not_used(self):
+        # 前のタブの取り残し(ウィンドウ直下)を、今のページとして読まない
+        self.frame._children = [self.empty]
+        old = _link(_FakeNode(*self.HOST, rect=(0, 100, 1000, 1000)), _TextDoc("前のページ"))
+        _link(self.window, self.frame, old)
+        self.assertIsNone(self.capturer._page_beside_empty(self.empty, 500, 500, []))
+
+    def test_waking_a_host_without_a_window_handle_does_nothing(self):
+        capture._wake_page(self.empty)   # NativeWindowHandle が無くても例外にしない
+        capture._wake_page(None)
+
+
+class LineHeadSnapTests(unittest.TestCase):
+    """行の 2 文字目を押したら、先頭の 1 文字を落とさず行頭から読む。"""
+
+    TEXT = "全国展開している動物カフェにいるギンバトです"
+
+    def setUp(self):
+        self.capturer = TextCapturer(lambda t: None, lambda: None, debug=False)
+
+    def _head(self, x, y=10):
+        return self.capturer._refine_to_click_char(_FakeRange(self.TEXT), x, y).GetText()
+
+    def test_the_second_character_of_a_line_reads_from_the_line_head(self):
+        # 以前は「国展開している…」と読み始めていた
+        self.assertEqual(self.TEXT, self._head(12))
+
+    def test_the_third_character_onward_starts_at_the_clicked_character(self):
+        self.assertEqual(self.TEXT[2:], self._head(20))
+        self.assertEqual(self.TEXT[3:], self._head(28))
+
+
 class CoverImageTests(unittest.TestCase):
     def test_a_tall_image_is_a_cover(self):
         self.assertTrue(capture._is_cover_image(

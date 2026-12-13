@@ -29,6 +29,7 @@
 
 デバッグ用に、直近の取得内容を capture_debug.log(毎回上書き)に残す。
 """
+import ctypes
 import os
 import queue
 import re
@@ -71,6 +72,11 @@ LINE_SEEK_MAX = 512
 BISECT_NEIGHBOR = 3
 # これ以下の幅の文字矩形は、実体のある文字の幅ではなく退化矩形とみなして捨てる。
 DEGENERATE_WIDTH = 1
+# 押した文字が行頭からこの文字数以内なら、行頭から読み始める。投稿の頭を押した
+# つもりで 2 文字目に当たると、先頭の 1 文字が欠けて「全国展開」が「国展開」、
+# 「展示スタッフ」が「示スタッフ」になっていた(実測: X で 4 回のうち 3 回欠けた)。
+# 3 文字目より先は、押した文字から読む(狙って押したとみなす)。
+LINE_HEAD_SNAP = 1
 
 # 「クリックした 1 件」を包むノードを示す ARIA ロール。読み上げをこの範囲の終わりで
 # 止める。X のタイムラインは投稿ごとに role="article" が付くので、これで隣の投稿や
@@ -119,6 +125,11 @@ EMPTY_PAGE_RETRY = 5
 EMPTY_PAGE_RETRY_DELAY = 0.1
 EMPTY_PAGE_CLASS = "Chrome_RenderWidgetHostHWND"
 EMPTY_PAGE_NAME = "Chrome Legacy Window"
+# 空の入れ物へ「中身を作って」と促すときに送る問い合わせ(_wake_page)。
+WM_GETOBJECT = 0x003D
+WAKE_OBJECT_IDS = (-4, -25)   # OBJID_CLIENT / UiaRootObjectId
+SMTO_ABORTIFHUNG = 0x0002
+WAKE_TIMEOUT_MS = 200
 # Chrome はタブを切り替えたあとも、前のタブのページの入れ物を画面に残すことがある。
 # すると座標→要素の問い合わせが前のタブの要素を返し、いま表示しているページでは
 # なく、前に開いていたページを読み上げてしまう(実測: Gmail を表示中に、前に開いて
@@ -247,6 +258,7 @@ class TextCapturer(threading.Thread):
                 break
             best = None
             best_area = None
+            hollow = None   # 中身の無いページの入れ物(ほかに候補が無いときだけ使う)
             for child in children:
                 budget -= 1
                 if budget <= 0:
@@ -257,10 +269,18 @@ class TextCapturer(threading.Thread):
                     continue
                 if not (r.left <= x < r.right and r.top <= y < r.bottom):
                     continue
+                # Chrome はページの枠の下に、同じ大きさの入れ物をいくつも重ねる。
+                # 中身の無い入れ物を先に掴むと、隣に中身のあるページがあっても
+                # 何も読めない。中身のある候補を優先する。
+                if _is_empty_page(child):
+                    hollow = hollow or child
+                    continue
                 # 座標を含む中で最も小さいものが、視覚的に最前面の要素
                 area = (r.right - r.left) * (r.bottom - r.top)
                 if best_area is None or area < best_area:
                     best, best_area = child, area
+            if best is None:
+                best = hollow
             if best is None:
                 break
             node = best
@@ -312,6 +332,24 @@ class TextCapturer(threading.Thread):
                        + (getattr(node, 'ControlTypeName', '?') if node is not None
                           else "該当なし"))
         return node
+
+    def _page_beside_empty(self, host, x, y, log=None):
+        """空の入れ物 host と同じウィンドウから、押した位置の中身のあるページを探す。
+
+        見つかれば押した位置の要素、無ければ None。ウィンドウ直下にぶら下がる
+        入れ物は、前のタブの取り残しなので使わない(_leave_stale_page を参照)。
+        """
+        window = _window_of(host)
+        if window is None:
+            return None
+        active = _active_page_document(window, x, y, None, skip_detached=True)
+        if active is None:
+            if log is not None:
+                log.append("=> 中身のあるページの入れ物がほかに無い")
+            return None
+        if log is not None:
+            log.append(f"=> 別の入れ物に表示中のページがあった: {_name_of(active)[:30]!r}")
+        return self._search_by_rect(active, x, y, log)
 
     def _leave_stale_page(self, control, x, y, log=None):
         """前のタブのページを掴んでいたら、いま表示しているタブのページへ移す。
@@ -472,8 +510,19 @@ class TextCapturer(threading.Thread):
             if _is_empty_page(control):
                 # 葉に見えるが、中身がまだ渡されていないだけ。回数を数え直して待つ
                 if empty_waits >= EMPTY_PAGE_RETRY:
-                    log.append("=> ページの中身がまだ読めない(Chrome が準備中)→ 取得失敗")
-                    return None
+                    # 待っても出てこない。同じウィンドウに中身のあるページの入れ物が
+                    # 別に無いか探す(実測: X で投稿を開いたあと、10 秒のあいだに
+                    # 3 回押して 3 回とも空のままだった)。
+                    found = self._page_beside_empty(control, x, y, log)
+                    if found is None:
+                        log.append("=> ページの中身がまだ読めない(Chrome が準備中)→ 取得失敗")
+                        return None
+                    control, _, leaf = self._resolve_click_target(found, x, y, log)
+                    settled = True
+                    break
+                if not empty_waits:
+                    log.append(f"=> 空の入れ物: {_describe_host(control)}")
+                    _wake_page(control)
                 empty_waits += 1
                 log.append(f"=> ページの中身が空(待機{empty_waits}) → 取り直す")
                 time.sleep(EMPTY_PAGE_RETRY_DELAY)
@@ -1080,6 +1129,10 @@ class TextCapturer(threading.Thread):
         r, k = self._bisect_start(text_range, before_click, reached_click)
         if r is None:
             return text_range
+        if k <= LINE_HEAD_SNAP:
+            if log is not None:
+                log.append(f"  クリック文字: 行頭から {k} 文字目 → 行頭から読む")
+            return text_range
         if log is not None:
             log.append(f"  クリック文字: 行頭から {k} 文字目を開始位置にする")
         return r
@@ -1636,7 +1689,41 @@ def _detached_window(host):
     return None
 
 
-def _active_page_document(window, x, y, stale_doc):
+def _wake_page(host):
+    """Chrome のページの入れ物へ、中身(アクセシビリティの木)を作るよう促す。
+
+    Chrome は読み上げ機能からの問い合わせ (WM_GETOBJECT) を受けたページだけ中身を
+    作る。入れ物が空のまま返ったときは問い合わせが届いていないことがあるので、
+    入れ物の窓へ直接送る。届かなくても害は無く、失敗は無視する。
+    """
+    try:
+        hwnd = host.NativeWindowHandle
+        if not hwnd:
+            return
+        send = ctypes.windll.user32.SendMessageTimeoutW
+        result = ctypes.c_size_t()
+        for object_id in WAKE_OBJECT_IDS:
+            send(ctypes.c_void_p(hwnd), WM_GETOBJECT, ctypes.c_size_t(0),
+                 ctypes.c_ssize_t(object_id), SMTO_ABORTIFHUNG, WAKE_TIMEOUT_MS,
+                 ctypes.byref(result))
+    except Exception:
+        pass
+
+
+def _describe_host(host):
+    """空だった入れ物の素性(記録用)。"""
+    try:
+        parent = host.GetParentControl()
+        siblings = parent.GetChildren() if parent is not None else []
+        hosts = sum(1 for s in siblings if _is_page_host(s))
+        return (f"hwnd={getattr(host, 'NativeWindowHandle', 0) or 0:#x} "
+                f"親={getattr(parent, 'ClassName', '?')!r} 同じ枠の入れ物={hosts} "
+                f"ウィンドウ={_name_of(_window_of(host))[:30]!r}")
+    except Exception as e:
+        return f"不明({type(e).__name__})"
+
+
+def _active_page_document(window, x, y, stale_doc, skip_detached=False):
     """ウィンドウから、クリック位置を含む枠をたどって表示中のページの文書を探す。
 
     ページの中身には降りない(数千要素あって遅い)。前のタブの文書 stale_doc と
@@ -1662,6 +1749,8 @@ def _active_page_document(window, x, y, stale_doc):
             if not (r.left <= x < r.right and r.top <= y < r.bottom):
                 continue
             if _is_page_host(child):
+                if skip_detached and depth == 0:
+                    continue   # ウィンドウ直下 = 前のタブの取り残し
                 try:
                     docs = [k for k in child.GetChildren() if _is_document(k)]
                 except Exception:
