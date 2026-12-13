@@ -88,6 +88,7 @@ $s = $ws.CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Star
 $s.TargetPath = "$env:SystemRoot\System32\wscript.exe"
 $s.Arguments = "`"$dir\launch.vbs`""
 $s.WorkingDirectory = $dir
+$s.IconLocation = "$dir\icon.ico,0"
 $s.Save()
 ```
 
