@@ -444,6 +444,23 @@ class _HiddenHeadRange(_LineRange):
         return [r for n, r in zip(range(self.start, self.end), rects) if n >= limit]
 
 
+class _MissingLineRects(_HiddenHeadRange):
+    """本文の途中だけが見えており、Line で取得した範囲は測れない。"""
+    MEASURED_LINES = 136
+
+    def Clone(self):
+        return _MissingLineRects(self.text, self.start, self.end)
+
+    def ExpandToEnclosingUnit(self, unit, waitTime=0):
+        super().ExpandToEnclosingUnit(unit, waitTime)
+        self.expanded = True
+
+    def GetBoundingRectangles(self):
+        if getattr(self, "expanded", False):
+            return []
+        return super().GetBoundingRectangles()
+
+
 class HiddenHeadLineTests(unittest.TestCase):
     """押した要素の先頭の行が隠れていても、押した行から読む(要素の先頭に戻らない)。"""
 
@@ -451,6 +468,18 @@ class HiddenHeadLineTests(unittest.TestCase):
 
     def setUp(self):
         self.capturer = TextCapturer(lambda t: None, lambda: None, debug=False)
+
+    def test_missing_line_rects_use_clicked_character(self):
+        text = "あいうえおかきくけこ" * 136
+        for i in (20, 31, 235, 999, 1359):
+            with self.subTest(i=i):
+                rng, verified = self.capturer._start_range_at_point(
+                    None, i % 10 * 8 + 4, i // 10 * 20 + 10, seed=_MissingLineRects(text))
+                self.assertTrue(verified)
+                self.assertEqual(text[i:], rng.GetText())
+
+    def test_missing_line_rects_do_not_jump_across_right_margin(self):
+        self.assertIsNone(self.capturer._hit_in_element(_MissingLineRects(self.TEXT), 90, 50))
 
     def test_reading_starts_at_the_clicked_line_below_hidden_lines(self):
         # 1, 2 行目は隠れている。4 行目 (y=60..80) の 3 文字目 (x=16..24) を押す

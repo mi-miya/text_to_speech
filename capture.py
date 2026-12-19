@@ -908,6 +908,11 @@ class TextCapturer(threading.Thread):
             if walked is not None:
                 r, matched = walked
                 return start_at(r), matched
+            hit = self._hit_in_element(element, x, y)
+            if hit is not None:
+                if log is not None:
+                    log.append("=> 行特定: 行矩形なし、本文内の文字矩形でクリック位置を確認")
+                return hit, True
         # 矩形が取れない(行が画面外)場合、Chromium 系では seed は要素先頭 =
         # クリック位置より前にあるのが通例なので、前方へ進みながら探す。
         if side is None:
@@ -1012,6 +1017,36 @@ class TextCapturer(threading.Thread):
             log.append(f"=> 行特定: {final} 行移動で確定(矩形一致なし 探索{probes[0]}回)")
         return start_at(r or seed), False
 
+    def _hit_in_element(self, element, x, y):
+        """行単位の範囲が壊れているとき、本文の先頭からの範囲で押した文字を探す。"""
+        try:
+            lo, hi = 0, len(element.GetText(self._max_chars) or "")
+            # 先頭が画面外でも、表示中の文字まで伸ばすと矩形が現れる。
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                prefix = element.Clone()
+                prefix.MoveEndpointByRange(End, prefix, Start, waitTime=0)
+                moved = prefix.MoveEndpointByUnit(End, auto.TextUnit.Character, mid,
+                                                  waitTime=0)
+                if moved != mid or _compare_endpoints(prefix, End, element, End) > 0:
+                    hi = mid
+                    continue
+                if any(rc.top > y or (rc.bottom > y and rc.right > x)
+                       for rc in _rects(prefix)):
+                    hi = mid
+                else:
+                    lo = mid
+            # 非表示部分や行間、別の項目を誤って採用しない。
+            char = self._char_range(element, lo)
+            if char is None or _compare_endpoints(char, End, element, End) > 0:
+                return None
+            if any(rc.left <= x < rc.right and rc.top <= y < rc.bottom
+                   for rc in _rects(char)):
+                return self._char_start_range(element, lo)
+        except Exception:
+            return None
+        return None
+
     def _walk_past_hidden_head(self, line, element, y, log=None):
         """要素の先頭の隠れた行を飛ばし、クリック行を探す。(範囲, 一致したか) か None。
 
@@ -1026,7 +1061,7 @@ class TextCapturer(threading.Thread):
                 if not r.Move(auto.TextUnit.Line, 1, waitTime=0):
                     break
                 r.ExpandToEnclosingUnit(auto.TextUnit.Line, waitTime=0)
-                if r.CompareEndpoints(Start, element, End) >= 0:
+                if _compare_endpoints(r, Start, element, End) >= 0:
                     break   # 要素の外へ出た
             except Exception:
                 break
@@ -1836,6 +1871,12 @@ def _smallest_containing(rects, x, y):
         if best_area is None or area <= best_area:
             best, best_area = i, area
     return best
+
+
+def _compare_endpoints(a, source, b, target):
+    # uiautomation の CompareEndpoints は比較先を COM オブジェクトに変換し忘れる。
+    return getattr(a, "textRange", a).CompareEndpoints(
+        source, getattr(b, "textRange", b), target)
 
 
 def _rects(text_range):
